@@ -9,9 +9,11 @@ The `/converse` endpoint negotiates on the request `Accept` header:
 * anything else -> the original single `{"reply": "..."}` JSON object.
 """
 
+import asyncio
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -102,6 +104,23 @@ def load_memory() -> str:
 
 
 _ha_disallowed: list[str] | None = None
+_ha_last_failure: float = 0.0
+HA_ALL_TOOLS = "mcp__home_assistant__*"
+# A dead HA MCP endpoint must not stall voice requests: bound the listing call
+# and, after a failure, skip retrying for a while.
+HA_LIST_TIMEOUT_S = 3.0
+HA_RETRY_AFTER_S = 60.0
+
+
+async def _list_ha_tools() -> list[Any]:
+    async with streamablehttp_client(
+        HA_MCP_URL,
+        headers={"Authorization": f"Bearer {HA_LLAT}"},
+        timeout=HA_LIST_TIMEOUT_S,
+    ) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            return (await session.list_tools()).tools
 
 
 async def ha_disallowed_tools() -> list[str]:
@@ -109,18 +128,20 @@ async def ha_disallowed_tools() -> list[str]:
 
     If HA can't be listed, disallow every HA tool rather than expose admin ones.
     """
-    global _ha_disallowed
+    global _ha_disallowed, _ha_last_failure
     if _ha_disallowed is None:
+        if time.monotonic() - _ha_last_failure < HA_RETRY_AFTER_S:
+            return [HA_ALL_TOOLS]
         try:
-            async with streamablehttp_client(
-                HA_MCP_URL, headers={"Authorization": f"Bearer {HA_LLAT}"}
-            ) as (read, write, _):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    tools = (await session.list_tools()).tools
-        except Exception:  # noqa: BLE001
-            logger.exception("Could not list HA MCP tools; disabling all of them")
-            return ["mcp__home_assistant__*"]
+            tools = await asyncio.wait_for(_list_ha_tools(), HA_LIST_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - includes TimeoutError
+            _ha_last_failure = time.monotonic()
+            logger.exception(
+                "Could not list HA MCP tools at %s; disabling them for %ds",
+                HA_MCP_URL,
+                HA_RETRY_AFTER_S,
+            )
+            return [HA_ALL_TOOLS]
         _ha_disallowed = [
             f"mcp__home_assistant__{t.name}"
             for t in tools
@@ -176,6 +197,15 @@ def build_options(
     include_partial_messages: bool = False,
     resume: str | None = None,
 ) -> ClaudeAgentOptions:
+    mcp_servers: dict[str, Any] = {"memory": memory_server}
+    # When HA's tools couldn't be listed, don't attach the server at all: the
+    # CLI would otherwise stall trying to connect to it before the first turn.
+    if HA_ALL_TOOLS not in disallowed_tools:
+        mcp_servers["home_assistant"] = {
+            "type": "http",
+            "url": HA_MCP_URL,
+            "headers": {"Authorization": f"Bearer {HA_LLAT}"},
+        }
     return ClaudeAgentOptions(
         model=MODEL,
         cwd=str(WORKDIR),
@@ -185,14 +215,7 @@ def build_options(
         # Custom prompt instead of the claude_code preset, which is written for
         # coding and adds ~20k tokens per turn.
         system_prompt=build_system_prompt(),
-        mcp_servers={
-            "home_assistant": {
-                "type": "http",
-                "url": HA_MCP_URL,
-                "headers": {"Authorization": f"Bearer {HA_LLAT}"},
-            },
-            "memory": memory_server,
-        },
+        mcp_servers=mcp_servers,
         # Restrict the built-in tool set. With the full Claude Code set (~30 tools)
         # the CLI defers WebSearch/WebFetch behind ToolSearch, costing an extra
         # turn per tool and pushing simple web questions into max_turns.
