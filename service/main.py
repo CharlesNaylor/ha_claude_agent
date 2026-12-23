@@ -3,8 +3,8 @@
 The `/converse` endpoint negotiates on the request `Accept` header:
 
 * `application/x-ndjson` (what the HA integration sends) -> stream the answer as
-  newline-delimited JSON events (`{"type": "delta", "text": ...}`, then a final
-  `{"type": "done"}`), so Home Assistant can push tokens into streaming TTS as
+  newline-delimited JSON events (`{"type": "delta", "text": ...}`, `tool_call`
+  and `tool_result` around each tool, then a final `{"type": "done"}`), so Home Assistant can push tokens into streaming TTS as
   the agent produces them.
 * anything else -> the original single `{"reply": "..."}` JSON object.
 """
@@ -23,10 +23,14 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from claude_agent_sdk import (
+    AssistantMessage,
     ClaudeAgentOptions,
     HookMatcher,
     ResultMessage,
     StreamEvent,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
     query,
 )
 from mcp import ClientSession
@@ -173,12 +177,17 @@ async def guard_call_service(
 def build_system_prompt() -> str:
     return (
         "You are a voice assistant for a home running Home Assistant. Your replies "
-        "are read aloud by text-to-speech.\n\n"
+        "are read aloud by text-to-speech, as you write them.\n\n"
         "Reply in one or two short, plain spoken sentences. No markdown, bullet "
         "points, URLs, or source citations. Everything you write is spoken "
         "verbatim, so say only the answer itself: never comment on tool results, "
         "instructions, formatting, or why you left something out. (Web search "
         "results ask for source links - don't add them, and don't mention them.)\n"
+        "The one exception: before looking something up on the web, or in weather, "
+        "history or calendar data, first say a brief 'Let me check.' in the same "
+        "turn as the tool call, so the listener isn't left in silence. Say it once "
+        "per request. For device commands and simple device status, say nothing "
+        "until you have the result.\n"
         "Use the Home Assistant tools to query and control devices. Find entity "
         "IDs with ha_search before acting on them, and briefly confirm what you did.\n"
         "For questions that need current information, use WebSearch and answer from "
@@ -263,8 +272,11 @@ async def _stream_events(
 
     Partial messages surface the raw Anthropic streaming events; we forward only
     `text_delta`s (spoken text), so thinking blocks and tool-call JSON never
-    reach the voice pipeline.
+    reach the voice pipeline. Tools are announced by id and name only.
     """
+    start = time.monotonic()
+    first_text: float | None = None
+    tool_names: dict[str, str] = {}
     resume = _sessions.get(conversation_id) if conversation_id else None
     options = build_options(
         await ha_disallowed_tools(), include_partial_messages=True, resume=resume
@@ -279,14 +291,51 @@ async def _stream_events(
                 if event.get("type") == "content_block_delta":
                     delta = event.get("delta") or {}
                     if delta.get("type") == "text_delta" and delta.get("text"):
+                        if first_text is None:
+                            first_text = time.monotonic() - start
+                            logger.info("Timing: first text at %.2fs", first_text)
                         yield _ndjson({"type": "delta", "text": delta["text"]})
+            elif isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, ToolUseBlock):
+                        tool_names[block.id] = block.name
+                        logger.info(
+                            "Timing: %s called at %.2fs",
+                            block.name,
+                            time.monotonic() - start,
+                        )
+                        yield _ndjson(
+                            {"type": "tool_call", "id": block.id, "name": block.name}
+                        )
+            elif isinstance(message, UserMessage) and isinstance(message.content, list):
+                for block in message.content:
+                    if (
+                        isinstance(block, ToolResultBlock)
+                        and block.tool_use_id in tool_names
+                    ):
+                        name = tool_names[block.tool_use_id]
+                        logger.info(
+                            "Timing: %s finished at %.2fs",
+                            name,
+                            time.monotonic() - start,
+                        )
+                        yield _ndjson(
+                            {
+                                "type": "tool_result",
+                                "id": block.tool_use_id,
+                                "name": name,
+                                "error": bool(block.is_error),
+                            }
+                        )
             elif isinstance(message, ResultMessage):
                 if conversation_id and message.session_id:
                     _sessions[conversation_id] = message.session_id
                 if message.subtype != "success":
                     yield _ndjson({"type": "error", "message": message.subtype})
     except Exception as err:  # noqa: BLE001
+        logger.exception("Agent run failed")
         yield _ndjson({"type": "error", "message": str(err)})
+    logger.info("Timing: done at %.2fs", time.monotonic() - start)
     yield _ndjson({"type": "done"})
 
 

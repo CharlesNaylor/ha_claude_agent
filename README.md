@@ -44,9 +44,17 @@ The config flow asks for two values:
 Once configured, assign the agent under **Settings → Voice Assistants →
 (your pipeline) → Conversation agent → Claude Bridge**.
 
+## Streaming speech
+
+Replies are spoken while Claude is still writing them, if the pipeline's
+text-to-speech engine supports streaming input (Piper does). Home Assistant starts
+speaking once a reply passes 60 characters, or as soon as a tool call follows some
+text, so Claude says a brief "Let me check" before slow lookups. Shorter replies are
+spoken when complete.
+
 ## Requirements
 
-- Home Assistant 2025.2.0 or newer.
+- Home Assistant 2025.9.0 or newer.
 - The external agent service (`service/`) running and reachable from HA.
 - The [Model Context Protocol Server](https://www.home-assistant.io/integrations/mcp_server/)
   integration enabled in HA if you want the agent to control devices.
