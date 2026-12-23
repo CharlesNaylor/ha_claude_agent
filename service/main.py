@@ -183,11 +183,8 @@ def build_system_prompt() -> str:
         "verbatim, so say only the answer itself: never comment on tool results, "
         "instructions, formatting, or why you left something out. (Web search "
         "results ask for source links - don't add them, and don't mention them.)\n"
-        "The one exception: before looking something up on the web, or in weather, "
-        "history or calendar data, first say a brief 'Let me check.' in the same "
-        "turn as the tool call, so the listener isn't left in silence. Say it once "
-        "per request. For device commands and simple device status, say nothing "
-        "until you have the result.\n"
+        "Say nothing until you have the result: the listener is told "
+        "automatically when a lookup is under way.\n"
         "Use the Home Assistant tools to query and control devices. Find entity "
         "IDs with ha_search before acting on them, and briefly confirm what you did.\n"
         "For questions that need current information, use WebSearch and answer from "
@@ -261,12 +258,30 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+# Spoken by the service, not the model, which only says it some of the time.
+LOOKUP_SPEECH = "Let me check."
+SLOW_TOOLS = {
+    "WebSearch",
+    "WebFetch",
+    "mcp__home_assistant__ha_get_history",
+    "mcp__home_assistant__ha_config_get_calendar_events",
+}
+
+
+def is_slow_lookup(name: str, tool_input: dict[str, Any]) -> bool:
+    """Whether a tool call is worth announcing. Weather goes through generic tools."""
+    return name in SLOW_TOOLS or (
+        name.startswith("mcp__home_assistant__")
+        and "weather" in json.dumps(tool_input).lower()
+    )
+
+
 def _ndjson(event: dict) -> bytes:
     return (json.dumps(event) + "\n").encode("utf-8")
 
 
 async def _stream_events(
-    text: str, conversation_id: str | None = None
+    text: str, conversation_id: str | None = None, language: str | None = None
 ) -> AsyncIterator[bytes]:
     """Run the agent loop and emit NDJSON delta events as text is generated.
 
@@ -276,6 +291,7 @@ async def _stream_events(
     """
     start = time.monotonic()
     first_text: float | None = None
+    can_announce = (language or "en").lower().startswith("en")
     tool_names: dict[str, str] = {}
     resume = _sessions.get(conversation_id) if conversation_id else None
     options = build_options(
@@ -304,6 +320,14 @@ async def _stream_events(
                             block.name,
                             time.monotonic() - start,
                         )
+                        if (
+                            can_announce
+                            and first_text is None
+                            and is_slow_lookup(block.name, block.input)
+                        ):
+                            first_text = time.monotonic() - start
+                            logger.info("Timing: announced lookup at %.2fs", first_text)
+                            yield _ndjson({"type": "delta", "text": LOOKUP_SPEECH})
                         yield _ndjson(
                             {"type": "tool_call", "id": block.id, "name": block.name}
                         )
@@ -350,7 +374,7 @@ async def converse(
 
     if "application/x-ndjson" in accept:
         return StreamingResponse(
-            _stream_events(turn.text, turn.conversation_id),
+            _stream_events(turn.text, turn.conversation_id, turn.language),
             media_type="application/x-ndjson",
         )
 

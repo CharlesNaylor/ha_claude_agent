@@ -49,7 +49,7 @@ Once configured, assign the agent under **Settings → Voice Assistants →
 Replies are spoken while Claude is still writing them, if the pipeline's
 text-to-speech engine supports streaming input (Piper does). Home Assistant starts
 speaking once a reply passes 60 characters, or as soon as a tool call follows some
-text, so Claude says a brief "Let me check" before slow lookups. Shorter replies are
+text, so the service says a brief "Let me check" (English only) before slow lookups. Shorter replies are
 spoken when complete.
 
 ## Requirements

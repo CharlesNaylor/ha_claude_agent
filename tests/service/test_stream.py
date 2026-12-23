@@ -42,7 +42,7 @@ def result(subtype="success"):
     )
 
 
-def run(monkeypatch, messages, fail=None):
+def run(monkeypatch, messages, fail=None, language=None):
     async def fake_query(prompt, options):
         for message in messages:
             yield message
@@ -56,7 +56,7 @@ def run(monkeypatch, messages, fail=None):
     monkeypatch.setattr(main, "ha_disallowed_tools", no_tools)
 
     async def collect():
-        return [json.loads(line) async for line in main._stream_events("hi")]
+        return [json.loads(line) async for line in main._stream_events("hi", None, language)]
 
     return asyncio.run(collect())
 
@@ -88,3 +88,23 @@ def test_max_turns_and_crash_report_errors(monkeypatch):
     assert [e["type"] for e in events] == ["delta", "error", "done"]
     events = run(monkeypatch, [text("Hm.")], fail=RuntimeError("boom"))
     assert [e["type"] for e in events] == ["delta", "error", "done"]
+
+
+def test_slow_lookup_is_announced_once_and_only_in_english(monkeypatch):
+    def call(id_, name, **tool_input):
+        return AssistantMessage(content=[ToolUseBlock(id_, name, tool_input)], model="m")
+
+    def deltas(messages, language=None):
+        events = run(monkeypatch, messages, language=language)
+        return [e["text"] for e in events if e["type"] == "delta"]
+
+    two = [call("1", "WebSearch"), call("2", "WebFetch"), text("Rain."), result()]
+    assert deltas(two, "en-US") == ["Let me check.", "Rain."]
+    assert deltas(two, "de") == ["Rain."]
+
+    ha = "mcp__home_assistant__"
+    weather = call("1", ha + "ha_get_state", entity_id="weather.home")
+    assert deltas([weather, result()]) == ["Let me check."]
+    light = call("1", ha + "ha_call_service", domain="light", service="turn_on")
+    assert deltas([light, text("Done."), result()]) == ["Done."]
+    assert deltas([text("Hm. "), call("1", "WebSearch"), result()]) == ["Hm. "]
